@@ -41,8 +41,7 @@ static uint32_t new_signaled_event(void) {
     return r;
 }
 
-// Logged the first time each: BOTW asks ICommonStateGetter 50 every frame (formatting and writing the line was ~1% of
-// the main thread).
+// Log each unhandled command once. Some applet queries repeat every frame.
 static void unhandled(const char *iface, uint32_t cmd) {
     static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     static struct { const char *iface; uint32_t cmd; } seen[64];
@@ -77,6 +76,7 @@ static void common_state_getter(Service *s, IpcReq *req, IpcResp *resp) {
     case 8: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;   // GetBootMode
     case 9: OUT(uint8_t, 0) = 1; resp_size(resp, 1); break;   // GetCurrentFocusState: in focus
     case 13: case 61: resp->copy_handles[resp->ncopy++] = kernel_create_event(NULL); break;
+    case 50: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;   // IsVrModeEnabled
     case 60: {  // GetDefaultDisplayResolution
         int w = getenv("SAVAGEWIND_DISPLAY_W") ? atoi(getenv("SAVAGEWIND_DISPLAY_W")) : 1920;
         LOG("[am] GetDefaultDisplayResolution -> %dx1080\n", w);
@@ -93,6 +93,9 @@ static void self_controller(Service *s, IpcReq *req, IpcResp *resp) {
     case 9: resp->copy_handles[resp->ncopy++] = kernel_create_event(NULL); break;
     case 40: OUT(uint64_t, 0) = 1; resp_size(resp, 8); break;  // CreateManagedDisplayLayer
     case 69: OUT(uint8_t, 0) = 0; resp_size(resp, 1); break;
+    // No applet suspension here. The tick count stays zero and the change event stays unsignaled.
+    case 90: resp_size(resp, sizeof(uint64_t)); break;  // GetAccumulatedSuspendedTickValue (zeroed reply)
+    case 91: resp->copy_handles[resp->ncopy++] = kernel_create_event(NULL); break;  // ...ChangedEvent
     default: UNHANDLED("ISelfController");
     }
 }
