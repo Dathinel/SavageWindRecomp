@@ -16,6 +16,7 @@
 // Test overrides: SAVAGEWIND_SCALE=<f> (render height = 1080 x f), SAVAGEWIND_WIDE_TEST=<f> (forced shape).
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,7 @@ int frame_gen_mult(int fg) {
     return m;
 }
 
+bool rt_mirror(void) { return g_settings.mirrored_world; }
 bool rt_fsr4(void) { return g_settings.upscaler == UPSCALE_FSR4 && upscaler_available(UPSCALE_FSR4); }
 // FSR 4 takes the same inputs and does the same jobs (anti-aliasing, sharpening) as FSR 3: everything that asks for
 // FSR 3 asks for either; vulkan/exec.c fsr3_scene picks the one to run
@@ -392,8 +394,15 @@ void dynamic_res_tick(float fps, float fps_generated, bool fg_on) {
     // (only in play: the title screen, loading screens, menus and cutscenes cost the GPU little or nothing of the
     // scene's, so a step judged there gains nothing. On the title it was judged "CPU-bound" at 141 fps and held at
     // full size for the whole run, while the world at 1440p, render scale 200%, ran GPU-bound at 58 fps)
-    if (framepace_title_ui() || framepace_loading_ui() || framepace_menu_ui() || framepace_map_ui() ||
-        framepace_in_event()) {
+    // In the pause menu, the map and the weapon/rune quick selects the step doesn't move at all, not even back from a
+    // step being measured: the game drew the world behind them once, into a target at the scene's scale, and a new
+    // step made that target again, empty. The quick select's world went black when the governor stepped while it was
+    // up (#1553, FSR 1 Dynamic on a UHD 620). A step being measured is judged once play is back.
+    if (framepace_menu_ui() || framepace_map_ui() || framepace_quick_ui()) {
+        dyn_res_hold = 0;
+        return;
+    }
+    if (framepace_title_ui() || framepace_loading_ui() || framepace_in_event()) {
         dyn_res_hold = 0;
         if (dyn_res_probe_step >= 0) dyn_res_step = dyn_res_probe_step - 1, dyn_res_probe_step = -1;  // (judged later)
         return;
@@ -501,12 +510,16 @@ void output_scale(double dw, double dh, bool reshape_allowed, OutScale *o) {
     bool movie = __atomic_load_n(&g_movie_playing, __ATOMIC_RELAXED) > 0;
     bool cutscene = g_settings.cutscenes_16_9 && framepace_in_event() && !framepace_dialogue_ui();
     extern bool ui_scope_frame_up(void);  // (runtime/ui_layout.c: the scope's frame covers 16:9 only, #1189)
-    bool scope = ui_scope_frame_up();
+    // (not in the pause menu or the map: going from the map back to the menu draws the scope's walls for a moment, the view
+    // went 16:9 for those frames, and the targets at the window's scale were made again, the menu's blurred picture of
+    // the game with them: black after the map on any window but 16:9, #1551)
+    bool scope = ui_scope_frame_up() && !framepace_menu_ui() && !framepace_map_ui();
     // The Camera rune open: its pictures are the 16:9 frame, which a wider or taller view came out squeezed or
     // stretched in (5120x1440, #1251); while it is up the view is 16:9 with bars, as the picture will be. On a wider
     // window too: its frame is laid out for 16:9, and HUD at edges took its corners out to the window's (#1355).
+    // (not in the album, the inventory and the other pages opened from it, which fill the window as they do from play, #1551)
     extern bool rt_camera_rune_active(void);  // (runtime/camera_stealth.c)
-    bool camera = rt_camera_rune_active();
+    bool camera = rt_camera_rune_active() && !framepace_menu_ui() && !framepace_map_ui();
     bool reshape = reshape_allowed && fabs(shape - 1.0) > 0.005 && !title_fit && !movie && !cutscene && !scope && !camera &&
                    (shape < 1 || !framepace_loading_black());
     if (!reshape) shape = 1.0;
@@ -585,6 +598,8 @@ float output_view_shape(void) { return g_view_shape; }
 float output_window_shape(void) { return g_window_shape; }
 float output_map_extra_y(void) { return g_map_extra_y; }
 
+// The pause pages' header, footer and frame on a taller window: at its edges, as the map's are. Not with HUD at edges
+// only: without it the inventory and the album stayed 16:9 with bars beside the map that fills the window (#1551).
 float output_pause_extra_y(void) {
 #ifdef SW_METAL
     return 0;
@@ -592,21 +607,45 @@ float output_pause_extra_y(void) {
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_NO_HUD_FIX") != NULL;
     float shape = g_view_shape;
-    return !off && g_settings.hud_edges && shape >= 0.75f && shape < 1 &&
-           framepace_menu_ui() && !framepace_map_ui() ? 360 * (1 / shape - 1) : 0;
+    if (off || shape < 0.75f || shape >= 1 || framepace_map_ui()) return 0;
+    // Three presented frames more once the menu is gone: the page's last ones are still being drawn then, and its header,
+    // footer and frame went back to the 16:9 place for them, a flash as it closed (#1551).
+    extern uint64_t renderer_present_count(void);
+    static _Atomic uint64_t last_page;  // (the last presented frame with a page up, + 1)
+    uint64_t frame = renderer_present_count() + 1;
+    if (framepace_menu_ui()) {
+        atomic_store_explicit(&last_page, frame, memory_order_relaxed);
+    } else {
+        uint64_t was = atomic_load_explicit(&last_page, memory_order_relaxed);
+        if (!was || frame > was + 3) return 0;
+    }
+    return 360 * (1 / shape - 1);
 #endif
 }
 
 float output_ui_extra_y(void) { return fmaxf(g_map_extra_y, output_pause_extra_y()); }
 
 // The taller world-map layout is implemented by Vulkan. Very narrow windows keep the console frame.
+// One presented frame more after the map closes: the screen manager has already gone back to the minimap while the map's
+// last frame is drawn, which came out 16:9 with bars on a taller window, a flash as the map closed (#1551).
 bool output_tall_map(float shape) {
 #ifdef SW_METAL
     return false;
 #else
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_NO_HUD_FIX") != NULL;
-    return !off && shape >= 0.75f && shape < 1 && framepace_map_ui();
+    if (off || shape < 0.75f || shape >= 1) return false;
+    extern uint64_t renderer_present_count(void);
+    static _Atomic uint64_t last_map;  // (the last presented frame with the map up, + 1)
+    uint64_t frame = renderer_present_count() + 1;
+    if (framepace_map_ui()) {
+        atomic_store_explicit(&last_map, frame, memory_order_relaxed);
+        return true;
+    }
+    // (not from the map to another pause page, whose layout takes over at once: with both, its header and footer moved out
+    // twice, off the window for that frame)
+    uint64_t was = atomic_load_explicit(&last_map, memory_order_relaxed);
+    return was && frame <= was + 1 && !framepace_menu_ui();
 #endif
 }
 
@@ -651,6 +690,48 @@ static struct { uint64_t proj; uint32_t set_t, set_a, wrote_t, wrote_a; } wide_c
 static unsigned wide_cam_next;
 static pthread_mutex_t wide_cam_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// What the game set for a projection whose values this wrote back, each of the two on its own (wide_cam_lock held). The
+// game sets the angle of the projection it places the markers with first and the aspect after, while another of its
+// threads makes matrices from it: between the two the angle is the game's and the aspect still the widened one. Taken as
+// a view that isn't 16:9 that went out with the narrow angle, and on a taller window the NPCs' names and arrows were
+// placed 1 / shape too far from the middle for a frame, again and again (#1551). An angle that is none of the game's (a
+// copy of a widened projection, made with its angle and aspect) is left with its aspect, as it is already wide.
+static void wide_cam_restore(uint64_t proj, uint32_t *tan_fovy, uint32_t *aspect) {
+    unsigned k = 0;
+    while (k < 16 && wide_cam[k].proj != proj) k++;
+    if (k == 16) return;
+    bool wrote_t = wide_cam[k].wrote_t == *tan_fovy, wrote_a = wide_cam[k].wrote_a == *aspect;
+    if (wrote_a && !wrote_t) {
+        float t, w;
+        memcpy(&t, tan_fovy, 4);
+        for (unsigned i = 0; i < 16; i++) {
+            memcpy(&w, &wide_cam[i].wrote_t, 4);
+            if (wide_cam[i].proj && wide_cam[i].wrote_t != wide_cam[i].set_t && fabsf(t - w) < 1e-5f) return;
+        }
+    }
+    if (wrote_t) *tan_fovy = wide_cam[k].set_t;
+    if (wrote_a) *aspect = wide_cam[k].set_a;
+}
+
+// Projections the game makes from the widened camera with half its aspect (tools/patches.py _persp_own): as made. On a
+// 32:9 window that half is 16:9: they were widened once more and took the world camera's place in output_world_proj and
+// rt_world_projection, so vulkan/mvec.c found no camera in the scene's matrices and TAA, FSR 3, DLSS and XeSS got no
+// jitter and no objects' vectors (#1244). One per thread that makes them.
+static _Atomic uint64_t persp_own[8];
+
+void rt_persp_own(uint64_t proj, int on) {
+    for (int i = 0; i < 8; i++) {
+        uint64_t was = on ? 0 : proj;
+        if (atomic_compare_exchange_strong(&persp_own[i], &was, on ? proj : 0)) return;
+    }
+}
+
+static bool persp_is_own(uint64_t proj) {
+    for (int i = 0; i < 8; i++)
+        if (atomic_load_explicit(&persp_own[i], memory_order_relaxed) == proj) return true;
+    return false;
+}
+
 void rt_persp(uint64_t proj, uint32_t *tan_fovy, uint32_t *aspect) {
     float t, a, nf[2];
     memcpy(nf, (const void *)(uintptr_t)(proj + 0x98), 8);
@@ -659,13 +740,10 @@ void rt_persp(uint64_t proj, uint32_t *tan_fovy, uint32_t *aspect) {
     static int wide_fov = -1;
     if (wide_fov < 0) wide_fov = getenv("SAVAGEWIND_NO_FOV_CAMERA_FIX") == NULL;
     bool world = nf[1] > 10001;
+    if (world && persp_is_own(proj)) return;
     if (world) {  // (values this wrote back: the game's own instead)
         pthread_mutex_lock(&wide_cam_lock);
-        for (unsigned i = 0; i < 16; i++)
-            if (wide_cam[i].proj == proj && wide_cam[i].wrote_t == *tan_fovy && wide_cam[i].wrote_a == *aspect) {
-                *tan_fovy = wide_cam[i].set_t, *aspect = wide_cam[i].set_a;
-                break;
-            }
+        wide_cam_restore(proj, tan_fovy, aspect);
         pthread_mutex_unlock(&wide_cam_lock);
     }
     uint32_t set_t = *tan_fovy, set_a = *aspect;
@@ -692,11 +770,6 @@ void rt_persp(uint64_t proj, uint32_t *tan_fovy, uint32_t *aspect) {
     memcpy(tan_fovy, &t, 4), memcpy(aspect, &a, 4);
     if (world) output_world_proj_set(t, a, nf[0], nf[1]);
     if (world && wide_fix && (*tan_fovy != set_t || *aspect != set_a)) {  // (the world's camera: written back)
-        memcpy((void *)(uintptr_t)(proj + 0xac), tan_fovy, 4), memcpy((void *)(uintptr_t)(proj + 0xb0), aspect, 4);
-        if (*tan_fovy != set_t && wide_fov) {  // fovy, sin and cos of its half too
-            float h = atanf(t), fsc[3] = {2 * h, sinf(h), cosf(h)};
-            memcpy((void *)(uintptr_t)(proj + 0xa0), fsc, 12);
-        }
         pthread_mutex_lock(&wide_cam_lock);
         unsigned k = 16;
         for (unsigned i = 0; i < 16 && k == 16; i++)
@@ -704,6 +777,11 @@ void rt_persp(uint64_t proj, uint32_t *tan_fovy, uint32_t *aspect) {
         if (k == 16) k = wide_cam_next++ & 15;
         wide_cam[k].proj = proj, wide_cam[k].set_t = set_t, wide_cam[k].set_a = set_a;
         wide_cam[k].wrote_t = *tan_fovy, wide_cam[k].wrote_a = *aspect;
+        memcpy((void *)(uintptr_t)(proj + 0xac), tan_fovy, 4), memcpy((void *)(uintptr_t)(proj + 0xb0), aspect, 4);
+        if (*tan_fovy != set_t && wide_fov) {  // fovy, sin and cos of its half too
+            float h = atanf(t), fsc[3] = {2 * h, sinf(h), cosf(h)};
+            memcpy((void *)(uintptr_t)(proj + 0xa0), fsc, 12);
+        }
         pthread_mutex_unlock(&wide_cam_lock);
     }
     if (nf[1] > 10001) {  // the world camera's projection as made (vulkan/mvec.c checks the scene's matrices with it)
@@ -794,7 +872,10 @@ static float halton(uint32_t i, uint32_t b) {
 // A perspective view's offset (x, y: fractions of its width and height, as float bits; tools/patches.py
 // _persp_matrix_offset), for a view rt_persp widens: the same distance in its 16:9 part (x / shape; on a taller window
 // y x shape), so what the game moves to a side lines up with the 16:9 layout around it. The world camera's also gets
-// the jitter.
+// the jitter. Mirrored world: the pause menu's Link is drawn as far to the other side, and his picture flipped about the
+// image's middle brings him back to his place (vulkan/exec.c pause_link_mirror, told by rt_pause_link_flipped).
+static _Atomic bool pause_link_flipped;
+bool rt_pause_link_flipped(void) { return atomic_load_explicit(&pause_link_flipped, memory_order_relaxed); }
 void rt_persp_offset(uint64_t proj, uint32_t *x, uint32_t *y) {
     float a, ox, oy, shape = g_view_shape, nf[2];
     memcpy(&a, (const void *)(uintptr_t)(proj + 0xb0), 4);
@@ -803,6 +884,15 @@ void rt_persp_offset(uint64_t proj, uint32_t *x, uint32_t *y) {
     if (shape != 1 && fabsf(a - 16.0f / 9.0f) < 0.01f) {
         if (shape > 1) ox /= shape;
         else oy *= shape;  // (a taller window: the vertical one, a fraction of the taller height)
+    }
+    if (nf[1] <= 10001 && fabsf(ox) > 0.05f) {
+        bool flip = rt_mirror() && framepace_menu_ui() && !framepace_map_ui();
+        if (flip) ox = -ox;
+        atomic_store_explicit(&pause_link_flipped, flip, memory_order_relaxed);
+        static int log = -1;
+        if (log < 0) log = getenv("SAVAGEWIND_LOG_MIRROR") != NULL;
+        static float last;
+        if (log && ox != last) LOG("[mirror] view offset %.4f (shape %.3f)\n", last = ox, shape);
     }
     uint32_t w = __atomic_load_n(&jitter_size[0], __ATOMIC_RELAXED), h = __atomic_load_n(&jitter_size[1], __ATOMIC_RELAXED);
     if (nf[1] > 10001 && rt_jitter_on() && w && h) {

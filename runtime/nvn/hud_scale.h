@@ -4,6 +4,8 @@
 // screen a point p goes to anchor + (p - anchor) x s.
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
 #include <math.h>
 
 // The anchor of a pane centred at c, on a screen from -edge to edge
@@ -25,6 +27,25 @@ static inline float hud_pause_edge_dy(float y, float shape) {
     return shape > 0 && shape < 1 ? hud_pause_anchor(y, shape) * (1 - shape) : 0;
 }
 
+// Where a pause page's pane (not a window's frame part) goes on a taller window, from its place on the window (x0..x1,
+// bottom..top, -1..1 in the 16:9 band): one at the band's top or bottom edge goes with that edge, a full-width one out
+// in the outer bands too, and a full-width one about the middle (the album's and the runes' panel behind the pictures)
+// grows over the window's height. By its middle alone, parts of the map frame's chrome on those pages stayed in the band
+// while the rest of their piece moved: a light square at its bottom-right corner, a seam under the header (#1551).
+// Gives a move (dy) or a stretch about a centre, in projected y.
+static inline void hud_pause_pane_place(float x0, float x1, float bottom, float top, float shape, float *dy,
+                                        float *stretch, float *about) {
+    *dy = 0, *stretch = 1, *about = 0;
+    if (!(shape > 0 && shape < 1)) return;
+    float center = (top + bottom) / 2, h = top - bottom;
+    bool at_top = top >= shape - 0.005f, at_bottom = bottom <= -shape + 0.005f, wide = x1 - x0 >= 1.98f;
+    if (at_top != at_bottom) *dy = (at_top ? 1 : -1) * (1 - shape);
+    else if (at_top) return;  // (over the band's whole height)
+    else if (wide && fabsf(center) < 0.02f && h > 0.01f) *stretch = 1 + 2 * (1 - shape) / h, *about = center;
+    else if (wide && fabsf(center) > 0.5f * shape) *dy = copysignf(1 - shape, center);
+    else *dy = hud_pause_edge_dy(center, shape);
+}
+
 // ui2d's four window pieces share parent bounds and border margins. Recognize their relationships,
 // so only a screen-wide pause frame expands; an item description or a modal window keeps its geometry.
 // 1/-1: horizontal top/bottom strip; 2: vertical end, which must grow with both strips.
@@ -42,6 +63,15 @@ static inline int hud_pause_frame_part(const float *margin, float w, float h, co
     if (vertical && ((fabsf(x - w / 2 + rw) < tol && fabsf(y - h / 2) < tol) ||
                      (fabsf(x + w / 2) < tol && fabsf(y - h / 2 + rw) < tol))) return 2;
     return 0;
+}
+
+// A piece of a w x h window of ui2d: each of the four has one of its corners at the window's. A pane that is no window
+// leaves the last window's size in its constants, so the size alone can't tell (#1551).
+static inline bool hud_window_piece(float w, float h, const float *rc) {
+    float tol = 1e-5f * fmaxf(w, h);
+    return w > 0 && h > 0 && rc[0] > 0 && rc[1] > 0 && rc[0] <= w + tol && rc[1] <= h + tol &&
+           (fabsf(rc[2] + w / 2) < tol || fabsf(rc[2] + rc[0] - w / 2) < tol) &&
+           (fabsf(rc[3] - h / 2) < tol || fabsf(rc[3] - rc[1] + h / 2) < tol);
 }
 
 // DoCommand's action cluster stays in the same native band as conversation prompts through event entry/exit.
@@ -184,13 +214,32 @@ static inline double hud_edge_scissor_dy(double y_center, double gh, double shap
 // icons left their counts (#913). The scope marker carries the part's layout kind (UI_LAYOUT_*, ui_layout.h) in the low
 // bits and its anchor, -1, 0 or 1 on each axis, above them.
 // (HUD_MARKERS: MainScreen3D, the names and markers over the world's people; HUD_BUBBLES: Message3D_00, what people say
-// over their heads)
-enum { HUD_KIND_MASK = 0xf, HUD_GROUP = 0x10, HUD_WORLD_3D = 0x200, HUD_MARKERS = 0x400, HUD_BUBBLES = 0x800 };
+// over their heads; HUD_MIRROR, HUD_MAP, HUD_MINIMAP, HUD_FLIP: Mirrored world, ui_layout.c ui_mirror_marker;
+// HUD_LIST_MASK: the background drawn back over the ends of a shop's list, ui_layout.c ui_shop_part)
+enum { HUD_KIND_MASK = 0xf, HUD_GROUP = 0x10, HUD_WORLD_3D = 0x200, HUD_MARKERS = 0x400, HUD_BUBBLES = 0x800,
+       HUD_MIRROR = 0x1000, HUD_MAP = 0x2000, HUD_MINIMAP = 0x4000, HUD_FLIP = 0x8000, HUD_LIST_MASK = 0x10000 };
 static inline unsigned hud_group_kind(unsigned kind, int ax, int ay) {
     return HUD_GROUP | (kind & HUD_KIND_MASK) | (unsigned)(ax + 1) << 5 | (unsigned)(ay + 1) << 7;
 }
 static inline int hud_group_ax(unsigned kind) { return (int)(kind >> 5 & 3) - 1; }
 static inline int hud_group_ay(unsigned kind) { return (int)(kind >> 7 & 3) - 1; }
+
+// Gameplay > Mirrored world (ui_layout.c ui_mirror_marker): the scene is flipped after the game draws it, the HUD isn't.
+// A marker over the world (a subtree of MainScreen3D_00, scope HUD_MIRROR) goes to the mirrored side of the screen
+// about its root's x in layout units (the anchor, the scope's second value), its own panes and text unflipped: every
+// pane of it moves by -2 x anchor, in the layer's view, before the other HUD changes (wide view's world_pos too, which
+// scales the moved translation as it does the game's). The HUD layers' projection is 40 degrees at 16:9, x = HUD_M00 x
+// / -z: a matrix with it in it (text: projection x view) moves by HUD_M00 x dx, a pane's view (3 x 4 rows) by dx.
+// The full world map's markers (AppMap's, the layout's scope marked HUD_MAP) the same way, about the screen's centre
+// where exec.c flips the map's terrain, and only over a frame's terrain that was flipped. The HUD minimap's (AppMap's
+// in play, HUD_MINIMAP) about the minimap's centre instead, where exec.c flips its terrain capture: the anchor less the
+// centre.
+#define HUD_M00 (2.7474774f * 9.0f / 16.0f)
+static inline uint64_t hud_anchor_bits(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+static inline float hud_anchor_float(uint64_t bits) { uint32_t u = (uint32_t)bits; float x; memcpy(&x, &u, 4); return x; }
+static inline float hud_mirror_dx(float anchor) { return -2 * anchor; }
+static inline void hud_mirror_view(float *v, float dx) { v[3] += dx; }
+static inline void hud_mirror_matrix(float *m, float dx) { m[3] += HUD_M00 * dx; }
 // On windows wider than 16:9 (shape > 1), outer horizontal anchors move from the 16:9 edge (1/shape) to the window edge (1)
 static inline float hud_edge_dx(float ax, float edge_x, float shape) {
     if (shape <= 1 || edge_x <= 0) return 0;

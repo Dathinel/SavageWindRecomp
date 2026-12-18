@@ -12,6 +12,9 @@
 #include <string.h>
 #include <shellapi.h>
 #include <timeapi.h>
+#include <objbase.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <io.h>
 
 #include "../gamelib.h"
@@ -32,29 +35,8 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 // does not fault: such buffers must be inside committed regions.
 static uint64_t g_lo, g_hi;
 #define COMMIT_CHUNK 0x10000ull
-#define SPARSE_HEAP_MAX_PAGES (0x0190000000ull / COMMIT_CHUNK)  // (the heap at its largest: HEAP_MAX_LARGEST, rt.h)
-#define SPARSE_HEAP_BITMAP_WORDS ((SPARSE_HEAP_MAX_PAGES + 63) / 64)
-static atomic_uint_fast64_t guest_commit_gen;
-static uint64_t sparse_heap_base, sparse_heap_size;
-static atomic_uint_fast64_t sparse_heap_pages[SPARSE_HEAP_BITMAP_WORDS];
 static bool sparse_heap_enabled;
 static bool sparse_heap_configured;
-
-static void sparse_heap_note_commit(uint64_t addr, uint64_t size) {
-    if (!size || addr >= sparse_heap_base + sparse_heap_size ||
-        (addr < sparse_heap_base && size <= sparse_heap_base - addr)) return;
-    uint64_t end = addr + size;
-    if (end < addr || end > sparse_heap_base + sparse_heap_size) end = sparse_heap_base + sparse_heap_size;
-    uint64_t first = (addr < sparse_heap_base ? 0 : addr - sparse_heap_base) / COMMIT_CHUNK;
-    uint64_t last = (end - sparse_heap_base + COMMIT_CHUNK - 1) / COMMIT_CHUNK;
-    for (uint64_t page = first; page < last && page < SPARSE_HEAP_MAX_PAGES; page++)
-        atomic_fetch_or_explicit(&sparse_heap_pages[page / 64], 1ull << (page % 64), memory_order_relaxed);
-}
-
-static void sparse_heap_clear_pages(void) {
-    for (size_t i = 0; i < SPARSE_HEAP_BITMAP_WORDS; i++)
-        atomic_store_explicit(&sparse_heap_pages[i], 0, memory_order_relaxed);
-}
 
 static bool guest_page_allows_access(DWORD protect, ULONG_PTR access) {
     if (protect & PAGE_GUARD) return false;
@@ -91,8 +73,6 @@ static bool lazy_commit(uint64_t a, ULONG_PTR access) {
         if (mi.State == MEM_RESERVE) {
             uint64_t base = a & ~(COMMIT_CHUNK - 1);
             if (VirtualAlloc((void *)(uintptr_t)base, COMMIT_CHUNK, MEM_COMMIT, PAGE_READWRITE)) {
-                atomic_fetch_add_explicit(&guest_commit_gen, 1, memory_order_relaxed);
-                sparse_heap_note_commit(base, COMMIT_CHUNK);
                 handled = true;
             } else if (VirtualQuery((void *)(uintptr_t)a, &mi, sizeof mi) && mi.State == MEM_COMMIT) {
                 handled = guest_page_allows_access(mi.Protect, access);
@@ -183,13 +163,7 @@ int plat_any_written(uint64_t addr, uint64_t size) {
 
 // Decommit everything: the range stays reserved, and pages come back zeroed when committed again (lazily).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
-    bool ok = VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
-    if (ok) {
-        atomic_fetch_add_explicit(&guest_commit_gen, 1, memory_order_relaxed);
-        if (lo < sparse_heap_base + sparse_heap_size && hi > sparse_heap_base)
-            sparse_heap_clear_pages();
-    }
-    return ok;
+    return VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
 }
 
 void plat_commit(uint64_t addr, uint64_t size) {
@@ -198,25 +172,6 @@ void plat_commit(uint64_t addr, uint64_t size) {
     if (!VirtualAlloc((void *)(uintptr_t)a, e - a, MEM_COMMIT, PAGE_READWRITE))
         fprintf(stderr, "[plat] commit %llx+%llx failed (%lu)\n", (unsigned long long)addr,
                 (unsigned long long)size, GetLastError());
-    else {
-        atomic_fetch_add_explicit(&guest_commit_gen, 1, memory_order_relaxed);
-        sparse_heap_note_commit(a, e - a);
-    }
-}
-
-uint64_t plat_guest_commit_generation(void) {
-    return atomic_load_explicit(&guest_commit_gen, memory_order_relaxed);
-}
-
-void plat_guest_sparse_heap_range(uint64_t base, uint64_t size) {
-    sparse_heap_base = base;
-    sparse_heap_size = size;
-    sparse_heap_clear_pages();
-}
-
-uint64_t plat_guest_sparse_heap_committed_word(uint64_t word) {
-    if (word >= SPARSE_HEAP_BITMAP_WORDS) return 0;
-    return atomic_load_explicit(&sparse_heap_pages[word], memory_order_relaxed);
 }
 
 bool plat_guest_commit_sparse_range(uint64_t addr, uint64_t size) {
@@ -238,8 +193,6 @@ bool plat_guest_commit_sparse_range(uint64_t addr, uint64_t size) {
                 (unsigned long long)addr, (unsigned long long)size, GetLastError());
         return false;
     }
-    atomic_fetch_add_explicit(&guest_commit_gen, 1, memory_order_relaxed);
-    sparse_heap_note_commit(begin, end - begin);
     return true;
 }
 
@@ -373,6 +326,8 @@ void plat_thread_elevate(void) {
     if (on) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 }
 
+void plat_thread_background(void) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
+
 // ---- process
 // Release builds are GUI-subsystem executables (no console window): stdout / stderr go to savagewind.log next to the
 // exe, and a fatal error shows a message box (plat_fatal_notice) instead of vanishing. Processes started by this one
@@ -445,7 +400,8 @@ void plat_fatal_notice(void) {
         tail[got] = 0;
         fclose(f);
         char *line = NULL;
-        for (char *p = tail; (p = strstr(p, "FATAL: ")) != NULL; p++) line = p;
+        for (char *p = tail; (p = strstr(p, "FATAL: ")) != NULL; p++)
+            if (strncmp(p, "FATAL: another fault on thread ", sizeof("FATAL: another fault on thread ") - 1)) line = p;
         if (!line) for (char *p = tail; (p = strstr(p, "*** ")) != NULL; p++) line = p;
         if (line) {
             char *end = strchr(line, '\n');
@@ -471,6 +427,11 @@ void plat_fatal_notice(void) {
                 snprintf(text + l, sizeof text - l, "\n\nNo Vulkan graphics driver was found. Install the latest driver "
                          "for your GPU from NVIDIA, AMD or Intel: the one Windows installs by itself often has no Vulkan. "
                          "Savage Wind needs Vulkan 1.3, or 1.2 with the extensions the FAQ lists.");
+            } else if (strstr(line, "SetProp() failed") || strstr(line, "create window") || strstr(line, "create Helper Window")) {  // (device.c create_window, #1502)
+                size_t l = strlen(text);
+                snprintf(text + l, sizeof text - l, "\n\nWindows has no room left for another window. This is a limit "
+                         "shared by all open programs, not your RAM. Close some programs, or sign out of Windows and "
+                         "back in, and start Savage Wind again.");
             } else if (strstr(line, "Vulkan") || strstr(line, "VK_") || strstr(line, "vk")) {  // (any other driver error)
                 size_t l = strlen(text);
                 snprintf(text + l, sizeof text - l, "\n\nThe graphics driver reported an error. Updating the driver for "
@@ -547,6 +508,8 @@ void plat_cpu_placement(void) {
             wine && !x ? " (Wine)" : hybrid && !x ? " (hybrid architecture)" : "");
     if (on) SetProcessAffinityMask(GetCurrentProcess(), one);
 }
+
+int plat_core_count(void) { return 0; }  // (not asked for here: the spin defaults stay as they were)
 
 int plat_cpu_count(void) {
     DWORD_PTR proc, sys;
@@ -633,17 +596,36 @@ const char *plat_symbol(uint64_t pc, uint64_t *offset) {
 
 const char *rt_host_fn_name(uint64_t pc, uint64_t *offset);  // runtime/dispatch.c
 
+static void print_frame(int i, uint64_t pc) {
+    uint64_t off = 0;
+    const char *s = plat_symbol(pc, &off);
+    if (!s) s = rt_host_fn_name(pc, &off);
+    if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
+    else fprintf(stderr, "  #%-2d %016llx savagewind+%llx\n", i, (unsigned long long)pc,
+                 (unsigned long long)(pc - (uint64_t)(uintptr_t)GetModuleHandleA(NULL)));
+}
+
+static const CONTEXT *g_bad_call;  // (unhandled_filter) a call to an address in no module
+
 void plat_print_backtrace(void) {
     void *bt[64];
     USHORT n = RtlCaptureStackBackTrace(0, 64, bt, NULL);
-    uint64_t exe = (uint64_t)(uintptr_t)GetModuleHandleA(NULL);
-    for (int i = 0; i < n; i++) {
-        uint64_t pc = (uint64_t)(uintptr_t)bt[i], off = 0;
-        const char *s = plat_symbol(pc, &off);
-        if (!s) s = rt_host_fn_name(pc, &off);
-        if (s) fprintf(stderr, "  #%-2d %016llx %s+%llx\n", i, (unsigned long long)pc, s, (unsigned long long)off);
-        else fprintf(stderr, "  #%-2d %016llx savagewind+%llx\n", i, (unsigned long long)pc,
-                     (unsigned long long)(pc - exe));
+    for (int i = 0; i < n; i++) print_frame(i, (uint64_t)(uintptr_t)bt[i]);
+    if (!g_bad_call) return;
+    // The walk above ends at that address, which has no unwind data: from its return address on, on top of the stack,
+    // it is the function that made the call and its callers (#1735: only amdvlk64.dll was known, not what called it)
+    CONTEXT c = *g_bad_call;
+    ULONG_PTR lo, hi;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    fprintf(stderr, "called from:\n");
+    for (int i = n; i < n + 48 && c.Rsp >= lo && c.Rsp + 8 <= hi; i++) {
+        if (i == n) c.Rip = *(uint64_t *)(uintptr_t)c.Rsp, c.Rsp += 8;
+        DWORD64 base, frame;
+        void *data;
+        PRUNTIME_FUNCTION f = c.Rip ? RtlLookupFunctionEntry(c.Rip, &base, NULL) : NULL;
+        if (!f) break;
+        print_frame(i, c.Rip);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, NULL);
     }
 }
 
@@ -670,6 +652,10 @@ static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS *ep) {
     MEMORY_BASIC_INFORMATION mi;
     if (VirtualQuery((void *)(uintptr_t)ep->ContextRecord->Rsp, &mi, sizeof mi) && mi.State == MEM_COMMIT)
         lr = *(uint64_t *)(uintptr_t)ep->ContextRecord->Rsp;
+    HMODULE m;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)(uintptr_t)ep->ContextRecord->Rip, &m))
+        g_bad_call = ep->ContextRecord;
     rt_fault_report(what, fa, ep->ContextRecord->Rip, lr);
 }
 
@@ -876,7 +862,9 @@ done:
 
 // The active HDR profile is in the display class's per-user ICM profile associations (ICMProfileAC), one group per
 // monitor. The group's last profile is the HDR one (e.g. {SDR.icc, HDR Calibrated Profile.icc}). Pick the group for
-// the game window's monitor; the desktop's GetICMProfile often returns only the SDR sRGB profile.
+// the game window's monitor; the desktop's GetICMProfile often returns only the SDR sRGB profile. The group has the
+// number of the monitor's driver key (EnumDisplayDevices: ...\\{4d36e96e-...}\\0003). Counting the groups by the
+// display's number took a monitor unplugged long ago, as they all keep theirs (#1645); only without a driver key now.
 typedef struct {
     wchar_t sub[64];
 } IccGroup;
@@ -885,7 +873,7 @@ static int icc_group_cmp(const void *a, const void *b) {
     return wcscmp(((const IccGroup *)a)->sub, ((const IccGroup *)b)->sub);
 }
 
-static int icc_registry_peak_for_display(int display, wchar_t *name, size_t name_cap) {
+static int icc_registry_peak_for_display(const wchar_t *device, int display, wchar_t *name, size_t name_cap) {
     HKEY hk;
     if (RegOpenKeyExW(HKEY_CURRENT_USER,
                       L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ICM\\ProfileAssociations\\Display\\"
@@ -914,6 +902,17 @@ static int icc_registry_peak_for_display(int display, wchar_t *name, size_t name
     qsort(groups, ng, sizeof groups[0], icc_group_cmp);
     int gi = display > 0 ? display - 1 : 0;  // DISPLAY1 -> first monitor group, etc.
     if (gi < 0 || gi >= ng) gi = 0;  // (unknown display: best effort on the first group)
+    DISPLAY_DEVICEW dd = {.cb = sizeof dd}, mon = {.cb = sizeof mon};
+    for (DWORD i = 0; device && EnumDisplayDevicesW(device, i, &dd, 0); i++, dd.cb = sizeof dd)
+        if (!i || (dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) {
+            mon = dd;
+            if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) break;
+        }
+    const wchar_t *num = wcsrchr(mon.DeviceKey, L'\\');
+    if (num && num[1]) {
+        for (gi = 0; gi < ng && _wcsicmp(groups[gi].sub, num + 1); gi++) {}
+        if (gi == ng) { RegCloseKey(hk); return 0; }  // (this monitor has no profile of its own)
+    }
     HKEY k;
     if (RegOpenKeyExW(hk, groups[gi].sub, 0, KEY_READ, &k) != ERROR_SUCCESS) {
         RegCloseKey(hk);
@@ -943,6 +942,20 @@ static int icc_registry_peak_for_display(int display, wchar_t *name, size_t name
     return peak;
 }
 
+bool plat_directinput_works(void) {
+    static const GUID clsid = {0x25E609E4, 0xB259, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    static const GUID iid = {0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IDirectInput8W *di = NULL;
+    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&di);
+    if (SUCCEEDED(hr) && di) {
+        hr = IDirectInput8_Initialize(di, GetModuleHandleW(NULL), DIRECTINPUT_VERSION);
+        IDirectInput8_Release(di);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return SUCCEEDED(hr);
+}
+
 int plat_hdr_peak_nits(void *hwnd_, char *profile, size_t profile_size) {
     HWND hwnd = (HWND)hwnd_;
     HMONITOR mon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
@@ -950,10 +963,13 @@ int plat_hdr_peak_nits(void *hwnd_, char *profile, size_t profile_size) {
     MONITORINFOEXW mi;
     mi.cbSize = sizeof mi;
     int display = 0;
-    if (mon && GetMonitorInfoW(mon, (MONITORINFO *)&mi))
+    const wchar_t *device = NULL;
+    if (mon && GetMonitorInfoW(mon, (MONITORINFO *)&mi)) {
+        device = mi.szDevice;
         swscanf(mi.szDevice, L"\\\\.\\DISPLAY%d", &display);
+    }
     wchar_t name[512] = L"";
-    int peak = icc_registry_peak_for_display(display, name, 512);
+    int peak = icc_registry_peak_for_display(device, display, name, 512);
     if (!peak) {  // (the display's SDR profile may still carry an MHC2 tag)
         HDC hdc = GetDC(hwnd);
         wchar_t path[1024];
@@ -1041,8 +1057,9 @@ void plat_accessibility_shortcuts(bool allow) {
     }
 }
 
-// End the process at once, skipping DLL teardown (from an atexit handler, after flushing). Exit status 0.
+// End the process at once, skipping DLL teardown (from an atexit handler, after flushing).
+int plat_exit_status;
 void plat_terminate(void) {
     plat_accessibility_shortcuts(true);  // (the atexit handlers after this one don't run)
-    TerminateProcess(GetCurrentProcess(), 0);
+    TerminateProcess(GetCurrentProcess(), (UINT)plat_exit_status);
 }

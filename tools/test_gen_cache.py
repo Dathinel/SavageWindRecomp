@@ -112,6 +112,20 @@ def main():
         cj = json.load(open(os.path.join(out2, 'main', 'lift_cache.json'), encoding='utf-8'))
         check(cj.get('version') == 1 and len(cj.get('chunks', {})) == nmain, 'unexpected lift_cache.json schema')
 
+        # 5. --regabi: the workers write the same calls as the parent, and a chunk lifted without it is not reused
+        out3 = os.path.join(root, 'out3')
+        r_ra1 = run_gen(['all', exefs, out1, *common, '--regabi', '--jobs', '1'])
+        check(r_ra1.returncode == 0, f'gen --regabi --jobs 1 failed:\n{r_ra1.stderr}')
+        check(f'main: wrote {nmain} chunks (0 reused)' in r_ra1.stderr, '--regabi must not reuse chunks lifted without it')
+        r_ra2 = run_gen(['all', exefs, out3, *common, '--regabi', '--jobs', '2'])
+        check(r_ra2.returncode == 0, f'gen --regabi --jobs 2 failed:\n{r_ra2.stderr}')
+        for mod in ('main', 'sdk'):
+            s1, s3 = snap_dir(os.path.join(out1, mod)), snap_dir(os.path.join(out3, mod))
+            check(set(s1) == set(s3), f'{mod}: --regabi file list differs between --jobs 1 and --jobs 2')
+            for fn in s1:
+                check(s1[fn][0] == s3[fn][0], f'{mod}/{fn}: --regabi content differs between --jobs 1 and --jobs 2')
+        check(b'GFN_PARAMS' in snap_dir(os.path.join(out3, 'main'))['main_000.c'][0], '--regabi chunks use GFN_PARAMS')
+
     print(f'ok: {checks} checks')
 
 

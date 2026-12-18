@@ -20,9 +20,11 @@
 #include <libavutil/sha.h>
 
 #include "../achievements.h"
+#include "../codemods.h"
 #include "../dlc_check.h"
 #include "../benchmark.h"
 #include "../game_sites.h"
+#include "../framepace.h"
 #include "../hle.h"
 #include "../ipc.h"
 #include "../language.h"
@@ -36,11 +38,14 @@
 #include "../music_volume.h"
 #include "archive.h"
 #include "fs_layout.h"
+#include "save_convert.h"
+#include "save_history_play.h"
 #include "save_profiles.h"
 #include "../mods.h"
 #include "../perfcount.h"
 #include "../platform.h"
 #include "../game_place.h"
+#include "../map_stamps.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -145,7 +150,8 @@ static void rom_dir_path(const uint8_t *dmeta, uint32_t dsize, uint32_t dir, cha
 // ---- files the overlay ADDS (names the game's RomFS doesn't have). The game parses the
 // RomFS tables itself, so they're extended: a copy of the file-meta table with the new entries appended (linked
 // into their directory's file list and the name hash buckets) is placed past the end of the image, the header,
-// directory table and hash table are patched to match. New files must go into existing directories.
+// directory table and hash table are patched to match. Directories the game doesn't have are added the same way: the
+// directory table moves past the end of the image too.
 static uint32_t romfs_hash(uint32_t parent, const char *name, uint32_t len) {
     uint32_t hash = parent ^ 123456789;
     for (uint32_t i = 0; i < len; i++) { hash = (hash >> 5) | (hash << 27); hash ^= (uint8_t)name[i]; }
@@ -172,6 +178,7 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
         snprintf(h2, sizeof h2, "%s/%s", root, r2);
         struct stat sb;
         if (stat(h2, &sb)) continue;
+        if (!rel[0] && !strcmp(e->d_name, CODE_MODS_DIR)) continue;  // (code mods' modules: runtime/codemods.c)
         if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, seen, nseen, out, n, cap); continue; }
         if (!rel[0] && mods_is_ignored_top_file(e->d_name)) continue;
         const char *key = r2;
@@ -202,6 +209,35 @@ static int64_t dir_lookup(const uint8_t *dm, uint64_t dsz, const char *path) {
         }
         if (child == 0xFFFFFFFFu || child + 0x18 > dsz) return -1;
         cur = child;
+    }
+    return cur;
+}
+
+// The directory "a/b/c", with those of its path that are missing added at the end of the table (dm, room for them
+// included) and to the name hash buckets
+static uint32_t dir_add(uint8_t *dm, uint64_t *dsz, uint8_t *hash, uint64_t hsz, const char *path) {
+    uint32_t cur = 0;
+    for (size_t at = 0, len = strlen(path); at < len;) {
+        const char *tok = path + at, *slash = strchr(tok, '/');
+        uint32_t nl = slash ? (uint32_t)(slash - tok) : (uint32_t)(len - at);
+        at += nl + 1;
+        char sofar[1024];
+        snprintf(sofar, sizeof sofar, "%.*s", (int)(tok - path) + (int)nl, path);
+        int64_t have = dir_lookup(dm, *dsz, sofar);
+        if (have >= 0) { cur = (uint32_t)have; continue; }
+        uint32_t entry = (uint32_t)*dsz, none = 0xFFFFFFFFu, bucket = romfs_hash(cur, tok, nl) % (uint32_t)(hsz / 4);
+        uint8_t *e = dm + entry;
+        memcpy(e, &cur, 4);
+        memcpy(e + 4, dm + cur + 8, 4);  // its parent's first child becomes its sibling
+        memcpy(e + 8, &none, 4);
+        memcpy(e + 0xC, &none, 4);
+        memcpy(e + 0x10, hash + 4 * bucket, 4);
+        memcpy(e + 0x14, &nl, 4);
+        memcpy(e + 0x18, tok, nl);
+        memcpy(dm + cur + 8, &entry, 4);
+        memcpy(hash + 4 * bucket, &entry, 4);
+        *dsz += 0x18 + ((nl + 3) & ~3u);
+        cur = entry;
     }
     return cur;
 }
@@ -265,8 +301,29 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     if (!n) { free(nf); return; }
     R->rom_files = realloc(R->rom_files, sizeof(RomFile) * (R->rom_nfiles + n));
     uint64_t hoff = h[5], hsz = h[6];
-    uint8_t *dcopy = malloc(dsz), *hcopy = malloc(hsz), *head = malloc(0x50);
+    uint64_t ndsz = dsz, dir_room = 0;  // (a directory on the way to a new file: at most one per two letters of its path)
+    for (int i = 0; i < n; i++) {
+        char dirp[1024];
+        strlcpy(dirp, nf[i].rel, sizeof dirp);
+        char *slash = strrchr(dirp, '/');
+        if (!slash) continue;
+        *slash = 0;
+        if (dir_lookup(dmeta, dsz, dirp) < 0) dir_room += (strlen(dirp) / 2 + 1) * 0x18 + strlen(dirp) * 4 + 4;
+    }
+    uint8_t *dcopy = calloc(1, dsz + dir_room), *hcopy = malloc(hsz), *head = malloc(0x50), *dhash = NULL;
     memcpy(dcopy, dmeta, dsz);
+    if (dir_room) {
+        dhash = malloc(h[2]);
+        if (romfs_image_pread(R->img, dhash, h[2], h[1]) != (ssize_t)h[2]) return;
+        for (int i = 0; i < n; i++) {
+            char dirp[1024];
+            strlcpy(dirp, nf[i].rel, sizeof dirp);
+            char *slash = strrchr(dirp, '/');
+            if (!slash) continue;
+            *slash = 0;
+            dir_add(dcopy, &ndsz, dhash, h[2], dirp);
+        }
+    }
     if (romfs_image_pread(R->img, hcopy, hsz, hoff) != (ssize_t)hsz || romfs_image_pread(R->img, head, 0x50, 0) != 0x50)
         return;
     // the file-meta table to extend: the override-patched copy if there is one
@@ -284,6 +341,13 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     memcpy(meta, base_meta, fsz);
     free(tmp);
     if (!R->ov_end) R->ov_end = (romfs_image_size(R->img) + 0xF) & ~0xFull;
+    uint64_t dir_at = h[3];
+    if (ndsz > dsz) {
+        dir_at = R->ov_end;
+        if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+        R->ov[R->ov_n++] = (Overlay){dir_at, ndsz, NULL, -1, dcopy};
+        R->ov_end = (dir_at + ndsz + 0xF) & ~0xFull;
+    }
     uint64_t meta_at = R->ov_end;  // the new table first, then the new files' data
     uint64_t data_at = (meta_at + nsz + 0xF) & ~0xFull;
     uint32_t nb = (uint32_t)(hsz / 4);
@@ -295,8 +359,8 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
         char *slash = strrchr(dirp, '/');
         const char *name = slash ? slash + 1 : nf[i].rel;
         if (slash) *slash = 0; else dirp[0] = 0;
-        int64_t dir = dir_lookup(dcopy, dsz, dirp);
-        if (dir < 0) { LOG("[fs] overlay file %s: directory not in the game's RomFS, skipped\n", nf[i].rel); continue; }
+        int64_t dir = dir_lookup(dcopy, ndsz, dirp);
+        if (dir < 0) { LOG("[fs] overlay file %s: its directory couldn't be added, skipped\n", nf[i].rel); continue; }
         uint32_t nl = (uint32_t)strlen(name), d32 = (uint32_t)dir, entry = (uint32_t)o, child;
         memcpy(&child, dcopy + dir + 0xC, 4);  // dir's first file -> becomes our sibling
         uint64_t rel = data_at - R->rom_data_off, size = nf[i].size;
@@ -327,8 +391,11 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     uint64_t fmeta_off = meta_at, fmeta_size = o;
     memcpy(head + 7 * 8, &fmeta_off, 8);
     memcpy(head + 8 * 8, &fmeta_size, 8);
+    memcpy(head + 3 * 8, &dir_at, 8);
+    memcpy(head + 4 * 8, &ndsz, 8);
     R->patches[R->npatches++] = (Patch){0, 0x50, head};
-    R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
+    if (dhash) R->patches[R->npatches++] = (Patch){h[1], h[2], dhash};
+    if (ndsz == dsz) R->patches[R->npatches++] = (Patch){h[3], dsz, dcopy};
     R->patches[R->npatches++] = (Patch){hoff, hsz, hcopy};
     LOG("[fs] overlay: %d new romfs files\n", added);
     free(nf);
@@ -1334,9 +1401,95 @@ static void title_footer_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz
     R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
     R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
     R->grown[R->ngrown++] = (GrownFile){"Layout/Title.blarc", nn - an};
+    if (delta) {  // (the pack too, when a mod's ResourceSizeTable has an entry for it)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){pack_path, delta};
+    }
     LOG("[fs] title footer: \"%s\" under the DLC line%s (archive %zu -> %zu bytes)\n", text,
         ach_added ? ", Achievements button (" TITLE_ACH_PART ")" : ach_n ? ", no Achievements button (Pa_SaveFile_05 not as expected)" : "",
         an, nn);
+}
+
+// A button pack made for the Wii U (Home > Better controllers: Proofeek's Ultimate Xbox / PS5 UI) brings its
+// controller's drawing for the Controls page as the Wii U's page: PaAllControllerTips_00 (the GamePad's), with its own
+// pictures (GamePadIllust_00/01) and the lines drawn to them. The Switch game shows PaAllControllerTipsNN_00, which the
+// pack leaves as the game's: its drawing never showed, and the device's drawing (hw_illust.c) came with the Switch's
+// lines, which the pack's own Bootup.pack keeps from being moved. The NN page becomes the pack's Wii U page (its
+// titles in every language, the animations the NN page's), at the end of the archive as the HUD letters' layouts, the
+// archive recompressed into the mod's Bootup.pack, served from memory. Returns true when it did.
+static bool controls_page_from_pack(const char *host, int k, const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
+    FILE *f = fopen(host, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long fl = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fl < 0x20 || fl > 128l * 1024 * 1024) { fclose(f); return false; }
+    size_t pn = (size_t)fl, an = 0, nn = 0, zn = 0;
+    uint8_t *pack = malloc(pn), *arc = NULL, *arc2 = NULL, *z2 = NULL;
+    bool got = pack && fread(pack, 1, pn, f) == pn;
+    fclose(f);
+    uint32_t pdoff, ps, pe, adoff, s0, e0;
+    int node = got ? sarc_find(pack, pn, "Layout/Common.sblarc", &pdoff, &ps, &pe) : -1;
+    if (node >= 0) arc = yaz0_unpack(pack + pdoff + ps, pe - ps, &an);
+    if (!arc || sarc_find(arc, an, "blyt/PaAllControllerTips_00.bflyt", &adoff, &s0, &e0) < 0) {
+        free(pack), free(arc);
+        return false;
+    }
+    uint32_t ns, ne0;
+    int li = sarc_find(arc, an, "blyt/PaAllControllerTipsNN_00.bflyt", &adoff, &ns, &ne0);
+    const uint8_t *wu = arc + adoff + s0;
+    size_t at = (an + 0x7F) & ~(size_t)0x7F, ln = e0 - s0;
+    if (li < 0 || ln < 0x14 || memcmp(wu, "FLYT", 4) || wu[4] != 0xFF || wu[5] != 0xFE) {
+        LOG("[fs] Controls page: the button pack's Wii U page isn't as expected, the Switch's stays\n");
+        free(pack), free(arc);
+        return false;
+    }
+    arc2 = malloc(at + ln);
+    memcpy(arc2, arc, an);
+    memset(arc2 + an, 0, at - an);
+    memcpy(arc2 + at, wu, ln);
+    nn = at + ln;
+    uint32_t s = (uint32_t)(at - adoff), e = (uint32_t)(nn - adoff);
+    memcpy(arc2 + 0x20 + li * 16 + 8, &s, 4);
+    memcpy(arc2 + 0x20 + li * 16 + 12, &e, 4);
+    uint32_t total = (uint32_t)nn;
+    memcpy(arc2 + 8, &total, 4);
+    z2 = yaz0_pack(arc2, nn, pack + pdoff + ps, &zn);
+    uint64_t old = pe - ps, delta = zn > old ? (zn - old + 0x1FFF) & ~0x1FFFull : 0;
+    size_t qn = pn + delta;
+    free(R->hud_pack);
+    R->hud_pack = calloc(1, qn);
+    R->hud_pack_size = qn;
+    memcpy(R->hud_pack, pack, pdoff + ps);
+    memcpy(R->hud_pack + pdoff + ps, z2, zn);
+    memcpy(R->hud_pack + pdoff + pe + delta, pack + pdoff + pe, pn - pdoff - pe);
+    uint32_t cnt = pack[0x1A] | pack[0x1B] << 8, ne = (uint32_t)(ps + zn), q32 = (uint32_t)qn;
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t s, e;
+        memcpy(&s, R->hud_pack + 0x20 + i * 16 + 8, 4);
+        memcpy(&e, R->hud_pack + 0x20 + i * 16 + 12, 4);
+        if (i == (uint32_t)node) { memcpy(R->hud_pack + 0x20 + i * 16 + 12, &ne, 4); continue; }
+        if (s >= pe) s += (uint32_t)delta, e += (uint32_t)delta;
+        memcpy(R->hud_pack + 0x20 + i * 16 + 8, &s, 4);
+        memcpy(R->hud_pack + 0x20 + i * 16 + 12, &e, 4);
+    }
+    memcpy(R->hud_pack + 8, &q32, 4);
+    free(pack), free(arc), free(arc2), free(z2);
+    meta_copy(fmeta, foff, fsz);
+    uint64_t rel = R->ov_end - R->rom_data_off, size = qn;
+    memcpy(R->ov_meta + R->rom_files[k].meta + 8, &rel, 8);
+    memcpy(R->ov_meta + R->rom_files[k].meta + 0x10, &size, 8);
+    if (R->ov_n == R->ov_cap) { R->ov_cap = R->ov_cap ? R->ov_cap * 2 : 256; R->ov = realloc(R->ov, sizeof *R->ov * R->ov_cap); }
+    R->ov[R->ov_n++] = (Overlay){R->ov_end, size, NULL, -1, R->hud_pack};
+    R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
+    R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+    R->grown[R->ngrown++] = (GrownFile){"Layout/Common.blarc", nn - an};
+    if (delta) {  // (the pack too: a mod's ResourceSizeTable holds its Bootup.pack to its size)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){"Pack/Bootup.pack", delta};
+    }
+    LOG("[fs] Controls page: the button pack's own drawing and lines (its Wii U page, archive %zu -> %zu bytes)\n", an, nn);
+    return true;
 }
 
 static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
@@ -1349,6 +1502,7 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
     if (k == R->rom_nfiles) return;
     if (mods_find_file(R->ov_sub, pack_path, host, sizeof host, NULL, 0)) {
         if (R == &images[0]) inventory_layout_from_overlay(host);
+        if (R == &images[0]) controls_page_from_pack(host, k, fmeta, foff, fsz);
         return;
     }
     uint64_t t0 = plat_now_ns();
@@ -1432,6 +1586,10 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
     R->ov_end = (R->ov_end + size + 0xF) & ~0xFull;
     R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
     R->grown[R->ngrown++] = (GrownFile){"Layout/Common.blarc", nn - an};
+    if (delta) {  // (the pack too: a mod's ResourceSizeTable holds its Bootup.pack to its size, and the pack no longer fit)
+        R->grown = realloc(R->grown, sizeof *R->grown * (R->ngrown + 1));
+        R->grown[R->ngrown++] = (GrownFile){"Pack/Bootup.pack", delta};
+    }
     glyphs_hud_positions_built(pos);
     LOG("[fs] HUD letters: %d button letters use the icon font (archive %zu -> %zu bytes, pack +%llu KB, %.0f ms)\n",
         panes, (size_t)old, zn, (unsigned long long)(delta >> 10), (plat_now_ns() - t0) / 1e6);
@@ -1764,6 +1922,81 @@ static uint32_t *rstb_entry(uint8_t *d, uint32_t ncrc, uint32_t nname, const cha
     return NULL;
 }
 
+// A mod's table (the overlay folder's) under the game's own (#1547): a table a mod manager left behind once its mods
+// were gone, or one made for other files, had shrine entries smaller than the files the game loads, and entering a
+// shrine stayed on the loading screen forever (the loader waits for room it never gets). Each of its entries gets at
+// least the game's size; a mod's bigger entries stay, and entries it lacks stay out (the game sizes those from the file).
+static void rstb_floor(uint8_t *d, uint32_t ncrc, uint32_t nname, const uint8_t *g, size_t gn) {
+    uint32_t gcrc = 0, gname = 0, raised = 0;
+    if (gn >= 12) memcpy(&gcrc, g + 4, 4), memcpy(&gname, g + 8, 4);
+    if (gn < 12 || memcmp(g, "RSTB", 4) || 12 + (uint64_t)gcrc * 8 + (uint64_t)gname * 132 > gn) return;
+    for (uint32_t i = 0, j = 0; i < ncrc && j < gcrc;) {  // (both sorted by crc32)
+        uint32_t ca, cb, va, vb;
+        memcpy(&ca, d + 12 + (uint64_t)i * 8, 4), memcpy(&cb, g + 12 + (uint64_t)j * 8, 4);
+        if (ca < cb) { i++; continue; }
+        if (cb < ca) { j++; continue; }
+        memcpy(&va, d + 12 + (uint64_t)i * 8 + 4, 4), memcpy(&vb, g + 12 + (uint64_t)j * 8 + 4, 4);
+        if (va < vb) memcpy(d + 12 + (uint64_t)i * 8 + 4, &vb, 4), raised++;
+        i++, j++;
+    }
+    for (uint32_t k = 0; k < gname; k++) {
+        const uint8_t *ge = g + 12 + (uint64_t)gcrc * 8 + (uint64_t)k * 132;
+        char name[129];
+        memcpy(name, ge, 128), name[128] = 0;
+        uint32_t *e = rstb_entry(d, ncrc, nname, name), gv, mv;
+        if (!e) continue;
+        memcpy(&gv, ge + 128, 4), memcpy(&mv, e, 4);
+        if (mv < gv) memcpy(e, &gv, 4), raised++;
+    }
+    if (raised)
+        LOG("[fs] overlay: %u ResourceSizeTable entries smaller than the game's given the game's sizes (a table left "
+            "from other mods makes loads wait forever, #1547)\n", raised);
+}
+
+// The packs in Pack/ have no entry in the game's table: it sizes them from the file. A table a mod manager wrote for a
+// mod's own TitleBG.pack kept that entry once the mod was off, smaller than the game's pack, and the pack no longer
+// loaded: a read at 0x38 while the game started, unless the mod was on again (SWMMPlus #20). An entry smaller than a
+// mod's own Dungeon pack (HD texture packs) never let the shrine load: its pack wasn't read and the loading screen
+// stayed forever (SWMMPlus #16). An entry for a pack gets at least the room the file the game will read takes, a mod's
+// or its own.
+static void rstb_pack_floor(uint8_t *d, uint32_t ncrc, uint32_t nname) {
+    int raised = 0;
+    for (int i = 0; i < R->rom_nfiles; i++) {
+        const char *p = R->rom_files[i].path;
+        size_t n = strlen(p);
+        if (n < 10 || strncmp(p, "Pack/", 5) || strcmp(p + n - 5, ".pack")) continue;
+        uint32_t *e = rstb_entry(d, ncrc, nname, p), v;
+        uint64_t size = R->rom_files[i].size;
+        if (R->ov_meta) memcpy(&size, R->ov_meta + R->rom_files[i].meta + 0x10, 8);  // (the overlay's file, when it has one)
+        uint64_t need = ((size + 31) & ~31ull) + 0x1000;
+        if (!e || need > UINT32_MAX) continue;
+        memcpy(&v, e, 4);
+        if (v >= need) continue;
+        v = (uint32_t)need;
+        memcpy(e, &v, 4);
+        raised++;
+    }
+    if (raised) LOG("[fs] overlay: %d pack entries in the mods' ResourceSizeTable smaller than the packs, raised (shrines never loaded, the "
+                    "game crashed at start)\n", raised);
+}
+
+// The biggest pack DungeonPackMgr may load from the mods in use (kernel.c shrine_extra). It asks at start, before the
+// add-on content is mounted, so this looks in the overlay folders themselves.
+uint64_t fs_shrine_pack_max(void) {
+    static const char *const subs[] = {"", "aoc/0010"}, *const more[] = {"RemainsFire", "RemainsWater", "RemainsWind", "RemainsElectric", "FinalTrial"};
+    uint64_t most = 0;
+    for (size_t k = 0; k < 2; k++)
+        for (int i = 0; i < 137 + 5; i++) {  // (Dungeon000-136: 120 up are the DLC's)
+            char p[64], host[4096];
+            struct stat sb;
+            if (i < 137) snprintf(p, sizeof p, "Pack/Dungeon%03d.pack", i);
+            else snprintf(p, sizeof p, "Pack/%s.pack", more[i - 137]);
+            if (mods_find_file(subs[k], p, host, sizeof host, NULL, 0) && !stat(host, &sb) && (uint64_t)sb.st_size > most)
+                most = (uint64_t)sb.st_size;
+        }
+    return most;
+}
+
 // A RomFS with the DLC merged into it (#188, #242): some dumping guides copy the DLC's RomFS over the game's, so its
 // main-map files (Map/MainField/D-7/D-7_Dynamic.smubin...) are the DLC's versions, a few KB bigger than the game's.
 // On the console the game reads those from the DLC (aoc:/0010/...), sized by their own "Aoc/0010/<path>" entries,
@@ -1859,6 +2092,15 @@ static void rstb_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
         LOG("[fs] voices: ResourceSizeTable not as expected, %d bigger banks left as they are\n", R->ngrown);
         free(d);
         return;
+    }
+    if (from_overlay) {
+        size_t gzn = R->rom_files[k].size, gn = 0;
+        uint8_t *gz = malloc(gzn), *g = NULL;
+        if (gz && romfs_image_pread(R->img, gz, gzn, R->rom_files[k].off) == (ssize_t)gzn) g = yaz0_unpack(gz, gzn, &gn);
+        free(gz);
+        if (g) rstb_floor(d, ncrc, nname, g, gn);
+        free(g);
+        rstb_pack_floor(d, ncrc, nname);
     }
     int changed = 0, dlc_changed = 0, mods = 0;
     uint64_t added = 0, dlc_added = 0;
@@ -2061,8 +2303,12 @@ static ssize_t romfs_read(RomImage *m, uint8_t *dst, uint64_t size, uint64_t off
                 r = in < m->ov[i].size ? (ssize_t)(n < m->ov[i].size - in ? n : m->ov[i].size - in) : 0;
                 memcpy(dst + done, m->ov[i].mem + in, (size_t)r);
             } else {
-                if (m->ov[i].fd < 0) m->ov[i].fd = open(m->ov[i].path, O_RDONLY);
-                r = in < m->ov[i].size ? pread(m->ov[i].fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
+                // (opened for this read only: kept open, each mod file read held a descriptor to the end, and a
+                // texture pack of 3668 files passed Linux's usual 1024 after two hours of travel; every file read
+                // then failed and the game froze, #1538)
+                int fd = in < m->ov[i].size ? open(m->ov[i].path, O_RDONLY) : -1;
+                r = fd >= 0 ? pread(fd, dst + done, n < m->ov[i].size - in ? n : m->ov[i].size - in, (off_t)in) : 0;
+                if (fd >= 0) close(fd);
             }
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -2188,12 +2434,23 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         if (!b) { resp->result = MAKE_RESULT(2, 6001); break; }
         if (size > b->size) size = b->size;
         kernel_watch_write("romfs read", b->addr, size);
+        // As on the console, a thread waiting for a file lets its core go. Holding it, a read from a cold hard drive
+        // stopped every game thread of that core, the main one too, and with it the frame (#1580)
+        kernel_host_work_begin();
         uint64_t ft0 = plat_now_ns();
+#ifdef _WIN32
+        // (the heap's pages commit as they are touched: a mod's file, or any from one romfs.bin, read into pages nothing had
+        // touched yet failed and the game got zeros)
+        if (plat_guest_sparse_heap_enabled()) plat_commit(b->addr, size);
+#endif
+        guest_os_write_begin(b->addr, size);  // (opt tex_track: pread into read-only pages fails)
         ssize_t n = romfs_read(m, (uint8_t *)(uintptr_t)b->addr, size, off);
+        guest_os_write_end();
         perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
         if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
         if (n > 0) music_note_read(m, off);
+        kernel_host_work_end();
         if (m != &images[0]) {  // (add-on content: its shrines and Divine Beasts)
             const char *path = image_file_at(m, off);
             static const char *last;
@@ -2315,15 +2572,187 @@ static Service *open_aoc_storage(int index) {
 }
 
 // ------------------------------------------------------------------ host-directory filesystem
-typedef struct { char root[1024]; } HostFs;
+typedef struct { char root[1024]; bool save_history; } HostFs;
+static bool g_save_history_session;
+static atomic_bool g_save_history_dirty, g_save_history_retention;
+static pthread_mutex_t save_history_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Only the native Load transition can arm the one read of the archived data.
+static pthread_mutex_t history_play_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic HistoryPlayStatus history_play_status;
+static struct {
+    uint8_t *data;
+    size_t size;
+    char id[65];
+    uint64_t deadline;
+    unsigned slot;
+    bool master;
+} history_play;
+
+static void history_play_clear(HistoryPlayStatus status) {  // (lock held)
+    free(history_play.data);
+    history_play.data = NULL;
+    atomic_store(&history_play_status, status);
+}
+
+RT_ON_RESET(history_play_reset) {
+    pthread_mutex_lock(&history_play_lock);
+    history_play_clear(HISTORY_PLAY_IDLE);
+    pthread_mutex_unlock(&history_play_lock);
+}
+
+bool fs_history_play_available(void) {
+    return g_site.history_pause_poll && g_save_history_session;
+}
+
+bool fs_history_play_ready(void) {
+    return fs_history_play_available() && framepace_save_load_ui() &&
+           !framepace_loading_ui() && !LD8(g_site.history_dialog_done);
+}
+
+HistoryPlayStatus fs_history_play_status(void) {
+    pthread_mutex_lock(&history_play_lock);
+    if (history_play.data && plat_now_ns() > history_play.deadline)
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+    HistoryPlayStatus status = atomic_load(&history_play_status);
+    pthread_mutex_unlock(&history_play_lock);
+    return status;
+}
+
+// The native confirmation callback will proceed through the anchor slot after this succeeds.
+bool fs_history_play_native(const char *id, int source_slot, unsigned anchor_slot, bool master) {
+    if (!fs_history_play_ready() || anchor_slot >= 8) return false;
+    size_t size;
+    bool mode;
+    uint8_t *data = sc_load_entry_read(sp_session_save_dir(), source_slot, id, &size, &mode);
+    pthread_mutex_lock(&history_play_lock);
+    bool armed = data && mode == master && !history_play.data && fs_history_play_ready();
+    if (armed) {
+        history_play.data = data;
+        history_play.size = size;
+        history_play.slot = anchor_slot;
+        history_play.master = master;
+        strcpy(history_play.id, id);
+        history_play.deadline = plat_now_ns() + 30000000000ull;
+        atomic_store(&history_play_status, HISTORY_PLAY_LOADING);
+    } else {
+        free(data);
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return armed;
+}
+
+bool fs_history_play_request(const char *id) {
+    if (!fs_history_play_ready()) return false;
+    size_t size;
+    bool master;
+    uint8_t *data = sc_history_read(sp_session_save_dir(), id, &size, &master);
+    pthread_mutex_lock(&history_play_lock);
+    bool queued = data && !history_play.data && fs_history_play_ready();
+    if (queued) {
+        history_play.data = data;
+        history_play.size = size;
+        history_play.master = master;
+        strcpy(history_play.id, id);
+        history_play.deadline = plat_now_ns() + 5000000000ull;
+        atomic_store(&history_play_status, HISTORY_PLAY_QUEUED);
+    } else {
+        if (!history_play.data)
+            history_play_clear(data ? HISTORY_PLAY_INTERRUPTED : HISTORY_PLAY_BAD_SAVE);
+        free(data);
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return queued;
+}
+
+void rt_history_confirm(Cpu *cpu, int title) {
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_QUEUED || !!title != framepace_title_ui()) return;
+    pthread_mutex_lock(&history_play_lock);
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_QUEUED) goto done;
+    uint64_t manager = LD64(g_site.history_save_manager);
+    if (plat_now_ns() > history_play.deadline || !manager || !fs_history_play_ready()) {
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        goto done;
+    }
+
+    // Ask the game for its first visible slot in the active difficulty. It supplies the normal load context,
+    // including the difficulty, and remains on disk while the Load transition reads the archived payload.
+    Cpu call = *cpu;
+    call.x[0] = manager;
+    call.x[1] = call.x[2] = 0;
+    guest_call(&call, g_site.history_slot_info);
+    uint64_t record = call.x[0];
+    if (!record || !LD8(record + 0x300) || (LD8(record + 0x304) != 0) != history_play.master) {
+        history_play_clear(HISTORY_PLAY_WRONG_MODE);
+        goto done;
+    }
+    unsigned slot = LD32(record + 0x2fc);
+    if (slot >= 8) {
+        history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        goto done;
+    }
+    history_play.slot = slot;
+    history_play.deadline = plat_now_ns() + 30000000000ull;
+    atomic_store(&history_play_status, HISTORY_PLAY_LOADING);
+    ST32(g_site.history_dialog_row, 0);
+    ST32(g_site.history_dialog_slot, slot);
+    ST8(g_site.history_dialog_confirmed, 1);
+    ST8(g_site.history_dialog_done, 1);
+done:
+    pthread_mutex_unlock(&history_play_lock);
+}
+
+static uint8_t *history_play_file(const char *relative, uint64_t *size) {
+    if (atomic_load(&history_play_status) != HISTORY_PLAY_LOADING) return NULL;
+    uint8_t *data = NULL;
+    pthread_mutex_lock(&history_play_lock);
+    if (atomic_load(&history_play_status) == HISTORY_PLAY_LOADING) {
+        char expected[] = "/0/game_data.sav";
+        expected[1] += history_play.slot;
+        if (plat_now_ns() > history_play.deadline) {
+            history_play_clear(HISTORY_PLAY_INTERRUPTED);
+        } else if (!strcmp(relative, expected)) {
+            data = history_play.data;
+            *size = history_play.size;
+            history_play.data = NULL;
+            atomic_store(&history_play_status, HISTORY_PLAY_IDLE);
+            LOG("[saves] loading manual checkpoint %.64s through slot %u\n", history_play.id, history_play.slot);
+        }
+    }
+    pthread_mutex_unlock(&history_play_lock);
+    return data;
+}
+
+static void capture_manual_saves(void) {
+    if (!atomic_load(&g_save_history_retention)) return;
+    ScReport r = {0};
+    if (sc_history_capture(sp_session_save_dir(), &r) != SC_OK) {
+        fprintf(stderr, "[saves] manual history: %s\n", r.detail);
+        atomic_store(&g_save_history_dirty, true);  // retry on the next commit
+    }
+    sc_report_free(&r);
+}
+
+void fs_manual_history_set_retention(bool retain) {
+    atomic_store(&g_save_history_retention, retain);
+}
+
+void fs_manual_history_start(bool have_save_lock) {
+    g_save_history_session = have_save_lock;
+    fs_manual_history_set_retention(g_settings.retain_manual_saves);
+    atomic_store(&g_save_history_dirty, false);
+    if (g_save_history_session) capture_manual_saves();
+}
 typedef struct { int fd; char path[1100]; uint8_t *patched; uint64_t patched_size; bool written, save_written; } HostFile;  // (written: since its last Flush)
 
 // The game wrote a file of a save (game_data.sav, or caption.sav next to it: Master Mode's mark): the achievements
 // read the save now, as played - before the game may load it back (after Ganon's end it does at once)
 static void save_written(const char *path) {
     size_t n = strlen(path);
-    if (n >= 13 && !strcmp(path + n - 13, "game_data.sav")) ach_game_wrote(path);
-    else if (n >= 11 && !strcmp(path + n - 11, "caption.sav") && n < 1100) {
+    if (n >= 13 && !strcmp(path + n - 13, "game_data.sav")) {
+        ach_game_wrote(path);
+        map_stamps_save_written(path);
+    } else if (n >= 11 && !strcmp(path + n - 11, "caption.sav") && n < 1100) {
         char g[1100];
         snprintf(g, sizeof g, "%.*sgame_data.sav", (int)(n - 11), path);
         if (!access(g, F_OK)) ach_game_wrote(g);
@@ -2440,7 +2869,7 @@ static void dir_close(Service *s) {
     free(d);
 }
 
-static void file(Service *s, IpcReq *req, IpcResp *resp) {
+static void file_op(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
@@ -2452,14 +2881,16 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
                 if (plat_guest_sparse_heap_enabled()) plat_commit(b->addr, (uint64_t)size);
         #endif
         ssize_t n;
-        if (f->patched) {  // (test warp)
+        if (f->patched) {  // (test warp or manual checkpoint)
             n = off >= 0 && (uint64_t)off < f->patched_size ? (ssize_t)((uint64_t)size < f->patched_size - (uint64_t)off ? (uint64_t)size : f->patched_size - (uint64_t)off) : 0;
-            memcpy((void *)(uintptr_t)b->addr, f->patched + off, (size_t)n);
+            if (n > 0) memcpy((void *)(uintptr_t)b->addr, f->patched + off, (size_t)n);
         } else if (f->fd < 0) {
             n = 0;
         } else {
             uint64_t ft0 = plat_now_ns();
+            guest_os_write_begin(b->addr, size > 0 ? (uint64_t)size : 0);  // (opt tex_track: pread into read-only pages fails)
             n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+            guest_os_write_end();
             perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
             if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         }
@@ -2480,6 +2911,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         ssize_t w;
         while ((w = pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off)) < 0 && fs_retry(&tries, "write", f->path)) {}
         if (w < 0) resp->result = errno_result();
+        else if (is_save_path(f->path)) ach_autosave_note_write();  // (#1275)
         f->written = true;
         free(f->patched);  // (the game saved: its own data from now on)
         f->patched = NULL;
@@ -2500,14 +2932,20 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 4: {
         struct stat sb;
-        if (f->fd < 0) { OUT(int64_t, 0) = 0; resp_size(resp, 8); break; }
-        fstat(f->fd, &sb);
-        OUT(int64_t, 0) = sb.st_size;
+        OUT(int64_t, 0) = f->patched ? (int64_t)f->patched_size :
+                          f->fd >= 0 && !fstat(f->fd, &sb) ? sb.st_size : 0;
         resp_size(resp, 8);
         break;
     }
     default: LOG("[fs] IFile cmd %u (ok)\n", req->cmd);
     }
+}
+
+// (the disk's work, and the waits of fs_retry, with the thread's core let go: see storage)
+static void file(Service *s, IpcReq *req, IpcResp *resp) {
+    kernel_host_work_begin();
+    file_op(s, req, resp);
+    kernel_host_work_end();
 }
 
 static void directory(Service *s, IpcReq *req, IpcResp *resp) {
@@ -2574,7 +3012,7 @@ static int rm_rf(const char *p, bool keep_root) {
     return keep_root ? 0 : rmdir(p);
 }
 
-static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+static void filesystem_op(Service *s, IpcReq *req, IpcResp *resp) {
     HostFs *fs = s->state;
     char p[2048], p2[2048];
     host_path(fs, in_path(req, 0), p, sizeof p);
@@ -2597,6 +3035,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         }
         return;
     }
+    if (fs->save_history && (req->cmd <= 6 || req->cmd == 13 ||
+                             (req->cmd == 8 && (IN(uint32_t, 0) & 2))))
+        atomic_store(&g_save_history_dirty, true);
     int tries = 0, r;
     switch (req->cmd) {
     case 0: {  // CreateFile(option, size)
@@ -2651,7 +3092,9 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
             if (!(mode & 2)) ach_game_loaded(p);  // (opened to read: loaded; to write, it's being saved over)
             if (log_saves) LOG("[fs] save: open %s %s\n", mode & 2 ? "write" : "read", p);
         }
-        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && test_warp_active()) {
+        if (fs->save_history && !(mode & 2))
+            f->patched = history_play_file(p + strlen(fs->root), &f->patched_size);
+        if (!f->patched && pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && test_warp_active()) {
             struct stat sb;
             if (!fstat(fd, &sb) && sb.st_size > 0 && (f->patched = malloc((size_t)sb.st_size)) &&
                 pread(fd, f->patched, (size_t)sb.st_size, 0) == (ssize_t)sb.st_size) {
@@ -2661,6 +3104,12 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
                 free(f->patched);
                 f->patched = NULL;
             }
+        }
+        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && !(mode & 2)) {
+            char from[1300] = "";  // (a manual checkpoint's folder: save_convert.c sc_history_read)
+            if (f->patched && fs->save_history)
+                snprintf(from, sizeof from, "%s-manual-history/%s", sp_session_save_dir(), history_play.id);
+            map_stamps_save_read(p, f->patched, f->patched_size, *from ? from : NULL);
         }
         Service *fsvc = service_new("IFile", file, f);
         fsvc->on_close = file_close;
@@ -2679,7 +3128,14 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         ipc_return_object(resp, dsvc);
         break;
     }
-    case 10: break;  // Commit
+    case 10:  // Commit: the files of a slot have been written
+        if (log_saves && is_save_path(p)) LOG("[fs] save: commit %s\n", fs->root);
+        if (fs->save_history && atomic_load(&g_save_history_retention) && atomic_load(&g_save_history_dirty)) {
+            pthread_mutex_lock(&save_history_lock);
+            if (atomic_exchange(&g_save_history_dirty, false)) capture_manual_saves();
+            pthread_mutex_unlock(&save_history_lock);
+        }
+        break;
     case 11: case 12: OUT(int64_t, 0) = 0x40000000; resp_size(resp, 8); break;
     case 13: rm_rf(p, true); break;
     case 14: memset(resp->data, 0, 0x20); resp_size(resp, 0x20); break;
@@ -2687,9 +3143,16 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
 }
 
+static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {  // (its core let go, as file)
+    kernel_host_work_begin();
+    filesystem_op(s, req, resp);
+    kernel_host_work_end();
+}
+
 static Service *open_host_fs(const char *sub) {
     HostFs *fs = calloc(1, sizeof *fs);
     g_save_dir = sp_session_save_dir();  // SAVAGEWIND_SAVE_DIR (test runs use a scratch copy), else the active save profile
+    fs->save_history = g_save_history_session && !strcmp(sub, "save_0");
     snprintf(fs->root, sizeof fs->root, "%s/%s", g_save_dir, sub);
     char cmd[1200];
     snprintf(cmd, sizeof cmd, "%s", fs->root);

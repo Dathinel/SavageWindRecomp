@@ -30,6 +30,14 @@ int main(void) {
     top[2] -= 10; margin[0] = margin[1] = margin[2] = margin[3] = 8;
     assert(hud_pause_frame_part(margin, 4000, 800, top) == 0);
 
+    // The album's and the runes' window, and a picture drawn with that window's size left in its constants (#1551).
+    float wt[4] = {1038, 162, -640, 304}, wb[4] = {1038, 162, -398, -142}, wr[4] = {242, 446, 398, 304};
+    float wl[4] = {242, 446, -640, 142}, picture[4] = {214, 120, -107, 60}, icon[4] = {240, 1, 0, 0};
+    assert(hud_window_piece(1280, 608, wt) && hud_window_piece(1280, 608, wb));
+    assert(hud_window_piece(1280, 608, wr) && hud_window_piece(1280, 608, wl));
+    assert(!hud_window_piece(1280, 608, picture) && !hud_window_piece(1500, 608, picture));
+    assert(!hud_window_piece(1280, 608, icon) && !hud_window_piece(0, 0, picture));
+
     // Native action-button cluster, its label and shadow all retain the conversation coordinate band.
     for (int i = 0; i < 3; i++) {
         float edge = (float[]){1, .9f, .75f}[i];
@@ -265,6 +273,23 @@ int main(void) {
                             0, 0, 0, 0, 0, 0, -1, 1000};
         hud_combined_layout_xy(m_wide, 1.3125f, &lx, &ly);
         assert(NEAR(lx, -280.0f) && NEAR(ly, -190.0f));
+    }
+
+    // The pause pages' chrome on a taller window, every piece with the edge it belongs to (#1551)
+    {
+        float dy, st, c;
+        hud_pause_pane_place(-1, 1, .4f, .75f, .75f, &dy, &st, &c);         // header band at the top
+        assert(NEAR(dy, .25f) && st == 1);
+        hud_pause_pane_place(.842f, 1, -.75f, -.40f, .75f, &dy, &st, &c);   // corner ornament at the bottom
+        assert(NEAR(dy, -.25f) && st == 1);
+        hud_pause_pane_place(-1, 1, -.75f, .75f, .75f, &dy, &st, &c);       // a full-height piece stays
+        assert(dy == 0 && st == 1);
+        hud_pause_pane_place(-1, 1, -.5f, .5f, .75f, &dy, &st, &c);         // screen-wide middle band stretches
+        assert(dy == 0 && NEAR(st, 1.5f) && NEAR(c, 0));
+        hud_pause_pane_place(-1, 1, -.6f, -.53f, .75f, &dy, &st, &c);       // screen-wide fog strip low down
+        assert(NEAR(dy, -.25f));
+        hud_pause_pane_place(-.2f, .2f, -.1f, .1f, 1, &dy, &st, &c);        // 16:9: nothing moves
+        assert(dy == 0 && st == 1);
     }
 
     puts("PASS: hud_scale");

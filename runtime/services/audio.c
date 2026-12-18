@@ -1217,7 +1217,17 @@ static void sdk_take_sink(SdkRen *r, uint64_t list) {
             for (uint32_t s = 0; s < n; s++) {
                 float v[6] = {0};
                 for (uint32_t k = 0; k < inputs; k++) v[k] = ch[k] ? (float)ch[k][s] * (1.0f / 32768.0f) : 0.0f;
-                audio_mix_sample(&r->mix3d, v, inputs, mode, r->out + s * out_ch);
+                float *in = v;
+                float m[6];
+                if (g_settings.mirrored_world && inputs >= 2) {
+                    memcpy(m, v, sizeof(float) * inputs);
+                    float t = m[0]; m[0] = m[1]; m[1] = t;
+                    if (inputs >= 6) {
+                        t = m[4]; m[4] = m[5]; m[5] = t;
+                    }
+                    in = m;
+                }
+                audio_mix_sample(&r->mix3d, in, inputs, mode, r->out + s * out_ch);
             }
             r->out_n = n;
             return;
@@ -1269,7 +1279,7 @@ static void sdk_sensor_volume(uint64_t list) {
 static void sdk_process(Cpu *c) {
     uint64_t list = *(const uint64_t *)(uintptr_t)c->x[0], lr = c->x[30];
     sdk_sensor_volume(list);
-    g_sdk_process(c);
+    GUEST_CALL(g_sdk_process, c);
     c->x[30] = lr;
     sdk_take_sink(&g_sdkren, list);
 }
